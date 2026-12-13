@@ -14,6 +14,8 @@
  * Trace IDs are forwarded both ways so log lines stay correlated.
  */
 
+import { Agent, setGlobalDispatcher } from 'undici';
+
 import { TRACE_HEADER, newTraceId } from '@quant/shared';
 
 import { getSession } from '../../../lib/auth/session.js';
@@ -23,6 +25,35 @@ const DEFAULT_NEST_BASE = 'http://127.0.0.1:3001';
 function nestBase(): string {
   return process.env['QUANT_API_BASE'] ?? DEFAULT_NEST_BASE;
 }
+
+/**
+ * undici's default 300s `headersTimeout` killed long-running upstream
+ * calls (e.g. `/api/instructions/analyze.sector` fans out per-stock LLM
+ * web-search passes and only returns headers when the whole pipeline
+ * finishes — observed at 429s → `UND_ERR_HEADERS_TIMEOUT` → opaque
+ * non-JSON 500 at the FE). Node's built-in fetch shares the global
+ * dispatcher with the npm undici package, so raising it once at module
+ * load covers every BFF hop. Tunable via env for ops.
+ */
+const DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS = 900_000;
+const DEFAULT_UPSTREAM_BODY_TIMEOUT_MS = 900_000;
+
+function envTimeoutMs(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.length === 0) return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+setGlobalDispatcher(
+  new Agent({
+    headersTimeout: envTimeoutMs(
+      'BFF_UPSTREAM_HEADERS_TIMEOUT_MS',
+      DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS,
+    ),
+    bodyTimeout: envTimeoutMs('BFF_UPSTREAM_BODY_TIMEOUT_MS', DEFAULT_UPSTREAM_BODY_TIMEOUT_MS),
+  }),
+);
 
 interface ProxyInit {
   readonly method?: 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH';
@@ -110,11 +141,43 @@ export function bffErrorResponse(err: unknown, traceId: string): Response {
       { status: err.status >= 500 ? 502 : err.status, headers: { [TRACE_HEADER]: traceId } },
     );
   }
-  const message = err instanceof Error ? err.message : String(err);
+  const message = describeError(err);
   return Response.json(
     { code: 'INTERNAL', message, trace_id: traceId, details: {} },
     { status: 500, headers: { [TRACE_HEADER]: traceId } },
   );
+}
+
+/**
+ * undici transport failures surface as a bare `TypeError: fetch failed`
+ * whose real cause (`UND_ERR_HEADERS_TIMEOUT`, `ECONNREFUSED`, …) lives
+ * on `err.cause` — unwrap one level so the FE cell error text is
+ * actionable.
+ */
+function describeError(err: unknown): string {
+  if (!(err instanceof Error)) return String(err);
+  if (!hasCause(err)) return err.message;
+  const cause = err.cause;
+  return `${err.message} (${describeCause(cause)})`;
+}
+
+function describeCause(cause: unknown): string {
+  if (cause instanceof Error) {
+    const code = errorCodeOf(cause);
+    return code === null ? `${cause.name}: ${cause.message}` : `${cause.message} [${code}]`;
+  }
+  if (typeof cause === 'object' && cause !== null) return cause.constructor.name;
+  return String(cause);
+}
+
+function hasCause(err: Error): err is Error & { cause: unknown } {
+  return 'cause' in err && err.cause !== undefined && err.cause !== null;
+}
+
+function errorCodeOf(err: Error): string | null {
+  if (!('code' in err)) return null;
+  const maybe: unknown = err.code;
+  return typeof maybe === 'string' && maybe.length > 0 ? maybe : null;
 }
 
 export function readTrace(req: Request): string {
